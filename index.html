@@ -2051,7 +2051,8 @@ function showSuggestions(query) {
   const historyItems = searchHistory.filter(h => h.toLowerCase().includes(q)).slice(0, 3).map(h => (
     { icon: '🕒', text: h, type: 'recent', action: () => performSearch(h) }
   ));
-  renderSuggestions(historyItems, q);
+  // Only redraw now if there is something to show; otherwise keep the current list to avoid flicker
+  if (historyItems.length || q.length < 2) renderSuggestions(historyItems, q);
 
   // Live: suggestions from the API (starts from 2 characters, e.g. "ar")
   clearTimeout(suggestTimer);
@@ -3425,6 +3426,7 @@ el.searchInput.addEventListener('focus', () => {
   if (!el.searchInput.value.trim()) showSuggestions('');
 });
 document.addEventListener('click', (e) => {
+  if (!e.isTrusted) return; // ignore script-triggered clicks (e.g. the auto Browse-tab click while searching)
   if (!e.target.closest('.search')) el.suggestions.classList.remove('show');
 });
 
