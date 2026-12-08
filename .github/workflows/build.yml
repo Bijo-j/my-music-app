@@ -17,7 +17,7 @@ jobs:
         with:
           node-version: '20'
 
-      # ✅ NEW: Force JDK 17 (Gradle/Cordova don't support Java 25 yet)
+      # ✅ THE FIX: force JDK 17 before Cordova/Gradle runs
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -30,11 +30,10 @@ jobs:
       - name: Create Cordova project
         run: |
           cordova create cordova-app com.bijoj.musicapp MyMusicApp
-          cp songs.html cordova-app/www/index.html
+          cp index.html cordova-app/www/index.html
           cd cordova-app
           cordova platform add android
 
-      # ✅ NEW (optional but recommended): verify Java version before build
       - name: Verify Java version
         run: java -version
 
