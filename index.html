@@ -77,6 +77,8 @@
   }
   .suggestion-item:last-child { border-bottom: none; }
   .suggestion-item:hover { background: var(--bg3); }
+  .suggestion-item.active { background: var(--bg3); }
+  .suggestion-item .s-text b { color: var(--green); font-weight: 700; }
   .suggestion-item .s-icon { font-size: 14px; opacity: 0.6; }
   .suggestion-item .s-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .suggestion-item .s-type { font-size: 10px; color: var(--light); text-transform: uppercase; }
@@ -1938,31 +1940,83 @@ function renderRecent() {
 // ══════════════════════════════════════════════════════════
 // SEARCH SUGGESTIONS
 // ══════════════════════════════════════════════════════════
-function showSuggestions(query) {
-  const q = query.toLowerCase().trim();
-  const items = [];
+// Live suggestions (artists / songs / albums) fetched from the same API while typing
+const suggestCache = {};
+let suggestReqId = 0;
+let suggestTimer = null;
+let suggestActive = -1;
+let suggestItems = [];
 
-  if (!q) {
-    if (searchHistory.length) {
-      searchHistory.slice(0, 6).forEach(h => {
-        items.push({ icon: '🕒', text: h, type: 'recent', action: () => performSearch(h) });
-      });
+function highlightMatch(text, q) {
+  const clean = decodeEntities(text);
+  const i = clean.toLowerCase().indexOf(q);
+  if (i < 0 || !q) return esc(clean);
+  return esc(clean.slice(0, i)) + '<b>' + esc(clean.slice(i, i + q.length)) + '</b>' + esc(clean.slice(i + q.length));
+}
+
+async function fetchLiveSuggestions(q) {
+  if (suggestCache[q]) return suggestCache[q];
+  const artists = [], songs = [], albums = [];
+  const seen = new Set();
+  const add = (list, text, kind) => {
+    const t = decodeEntities(String(text || '')).trim();
+    const k = t.toLowerCase();
+    if (!t || seen.has(k)) return;
+    seen.add(k);
+    list.push({ text: t, kind });
+  };
+
+  let gotAny = false;
+  // 1) Global search: returns artists, songs and albums together
+  try {
+    const res = await fetchT(`${SAAVN_API}/search?query=${encodeURIComponent(q)}`, 6000);
+    if (res.ok) {
+      const d = (await res.json())?.data || {};
+      (d.artists?.results || []).slice(0, 4).forEach(a => add(artists, a.name || a.title, 'artist'));
+      (d.songs?.results || []).slice(0, 5).forEach(a => add(songs, a.name || a.title, 'song'));
+      (d.albums?.results || []).slice(0, 3).forEach(a => add(albums, a.name || a.title, 'album'));
+      gotAny = artists.length + songs.length + albums.length > 0;
     }
-  } else {
-    searchHistory.filter(h => h.toLowerCase().includes(q)).slice(0, 4).forEach(h => {
-      items.push({ icon: '🕒', text: h, type: 'recent', action: () => performSearch(h) });
-    });
+  } catch (e) { /* fall through to fallback */ }
+
+  // 2) Fallback: song search (also pulls artist names out of the songs)
+  if (!gotAny) {
+    try {
+      const res = await fetchT(`${SAAVN_API}/search/songs?query=${encodeURIComponent(q)}&page=0&limit=10`, 6000);
+      if (res.ok) {
+        const list = (await res.json())?.data?.results || [];
+        list.forEach(song => {
+          let names = [];
+          if (song.artists?.primary) names = song.artists.primary.map(a => a.name);
+          else if (song.primaryArtists) names = String(song.primaryArtists).split(',');
+          names.forEach(n => { if (String(n).toLowerCase().includes(q)) add(artists, n, 'artist'); });
+        });
+        list.forEach(song => add(songs, song.name || song.title, 'song'));
+        list.forEach(song => { if (song.album?.name) add(albums, song.album.name, 'album'); });
+      }
+    } catch (e) { /* ignore */ }
   }
 
+  const out = [
+    ...artists.slice(0, 3),
+    ...songs.slice(0, 5),
+    ...albums.slice(0, 2),
+  ];
+  if (out.length) suggestCache[q] = out;
+  return out;
+}
+
+function renderSuggestions(items, q) {
+  suggestItems = items;
+  suggestActive = -1;
   if (!items.length) {
     el.suggestions.classList.remove('show');
     return;
   }
-
   el.suggestions.innerHTML = items.map((it, i) => `
     <div class="suggestion-item" data-si="${i}">
       <span class="s-icon">${it.icon}</span>
-      <span class="s-text">${esc(it.text)}</span>
+      <span class="s-text">${q ? highlightMatch(it.text, q) : esc(it.text)}</span>
       <span class="s-type">${it.type}</span>
     </div>
   `).join('');
@@ -1975,6 +2029,45 @@ function showSuggestions(query) {
       el.suggestions.classList.remove('show');
     });
   });
+}
+
+function showSuggestions(query) {
+  const q = query.toLowerCase().trim();
+  const items = [];
+
+  if (!q) {
+    clearTimeout(suggestTimer);
+    suggestReqId++;
+    if (searchHistory.length) {
+      searchHistory.slice(0, 6).forEach(h => {
+        items.push({ icon: '🕒', text: h, type: 'recent', action: () => performSearch(h) });
+      });
+    }
+    renderSuggestions(items, '');
+    return;
+  }
+
+  // Instant: matching recent searches
+  const historyItems = searchHistory.filter(h => h.toLowerCase().includes(q)).slice(0, 3).map(h => (
+    { icon: '🕒', text: h, type: 'recent', action: () => performSearch(h) }
+  ));
+  renderSuggestions(historyItems, q);
+
+  // Live: suggestions from the API (starts from 2 characters, e.g. "ar")
+  clearTimeout(suggestTimer);
+  const reqId = ++suggestReqId;
+  if (q.length < 2) return;
+  suggestTimer = setTimeout(async () => {
+    const live = await fetchLiveSuggestions(q);
+    // Ignore stale responses (user kept typing or cleared the box)
+    if (reqId !== suggestReqId || el.searchInput.value.trim().toLowerCase() !== q) return;
+    const icons = { artist: '🎤', song: '🎵', album: '💿' };
+    const histTexts = new Set(historyItems.map(h => h.text.toLowerCase()));
+    const liveItems = live
+      .filter(l => !histTexts.has(l.text.toLowerCase()))
+      .map(l => ({ icon: icons[l.kind], text: l.text, type: l.kind, action: () => performSearch(l.text) }));
+    renderSuggestions([...historyItems, ...liveItems], q);
+  }, 200);
 }
 
 function performSearch(q) {
@@ -3303,6 +3396,30 @@ el.searchInput.addEventListener('input', () => {
       }
     }
   }, 500);
+});
+el.searchInput.addEventListener('keydown', (e) => {
+  const open = el.suggestions.classList.contains('show') && suggestItems.length;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    if (!open) return;
+    e.preventDefault();
+    const n = suggestItems.length;
+    suggestActive = e.key === 'ArrowDown' ? (suggestActive + 1) % n : (suggestActive - 1 + n) % n;
+    el.suggestions.querySelectorAll('[data-si]').forEach((node, i) => {
+      node.classList.toggle('active', i === suggestActive);
+      if (i === suggestActive) node.scrollIntoView({ block: 'nearest' });
+    });
+  } else if (e.key === 'Enter') {
+    if (open && suggestActive >= 0) {
+      e.preventDefault();
+      const it = suggestItems[suggestActive];
+      el.suggestions.classList.remove('show');
+      if (it.action) it.action();
+    } else {
+      el.suggestions.classList.remove('show');
+    }
+  } else if (e.key === 'Escape') {
+    el.suggestions.classList.remove('show');
+  }
 });
 el.searchInput.addEventListener('focus', () => {
   if (!el.searchInput.value.trim()) showSuggestions('');
